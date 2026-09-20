@@ -23,10 +23,10 @@ Standard Angular `HttpClient` processes network responses directly on the main U
 
 ## Features
 
-* ** True Multi-Threading:** Offloads network operations, string parsing, and dataset processing away from the main loop.
-* ** Instant-On Local Cache:** Native asynchronous IndexedDB integration for offline-first, millisecond-level initial paint.
-* ** Fine-Grained Reactivity:** Returns native, read-only Angular Signals—perfectly optimized for modern, Zone-less Angular architectures.
-* ** Lightweight & Tree-shakable:** Built directly on vanilla browser primitives (`Worker` and `idb`) keeping your bundle lean.
+* **True Multi-Threading:** Offloads network operations, string parsing, and dataset processing away from the main loop.
+* **Instant-On Local Cache:** Native asynchronous IndexedDB integration for offline-first, millisecond-level initial paint.
+* **Fine-Grained Reactivity:** Returns native, read-only Angular Signals—perfectly optimized for modern, Zone-less Angular architectures.
+* **Lightweight & Tree-shakable:** Built directly on vanilla browser primitives (`Worker` and `idb`) keeping your bundle lean.
 
 ---
 
