@@ -1,13 +1,33 @@
 {
   "name": "ngx-offload-client",
-  "version": "0.0.1",
+  "version": "1.0.0",
+  "description": "Offload HTTP fetching, JSON parsing and IndexedDB caching to a Web Worker, exposed as Angular Signals.",
+  "keywords": [
+    "angular",
+    "signals",
+    "web-worker",
+    "indexeddb",
+    "cache",
+    "http",
+    "offline",
+    "stale-while-revalidate"
+  ],
+  "license": "MIT",
+  "author": "Atharva Tribhuwane",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/atharva-tribhuwane/ngx-offload-client.git"
+  },
+  "homepage": "https://github.com/atharva-tribhuwane/ngx-offload-client#readme",
+  "bugs": {
+    "url": "https://github.com/atharva-tribhuwane/ngx-offload-client/issues"
+  },
   "peerDependencies": {
-    "@angular/common": "^21.2.19",
-    "@angular/core": "^21.2.0"
+    "@angular/common": "^21.0.0",
+    "@angular/core": "^21.0.0"
   },
   "dependencies": {
-    "tslib": "^2.3.0",
-    "idb": "^8.0.0"
+    "tslib": "^2.3.0"
   },
   "sideEffects": false
 }

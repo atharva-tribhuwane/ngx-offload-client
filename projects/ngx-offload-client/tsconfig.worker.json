@@ -1,0 +1,10 @@
+/* Type-checks the worker bundle in isolation from the DOM lib. Used by scripts/build-worker.mjs. */
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "lib": ["es2022", "webworker"],
+    "types": []
+  },
+  "files": ["src/lib/workers/offload.worker.ts"]
+}

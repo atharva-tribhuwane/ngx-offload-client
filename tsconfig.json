@@ -31,6 +31,9 @@
     },
     {
       "path": "./projects/ngx-offload-client/tsconfig.spec.json"
+    },
+    {
+      "path": "./projects/ngx-offload-client/tsconfig.worker.json"
     }
   ]
 }

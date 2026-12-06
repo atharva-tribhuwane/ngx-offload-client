@@ -9,5 +9,10 @@
     "types": []
   },
   "include": ["src/**/*.ts"],
-  "exclude": ["**/*.spec.ts"]
+  "exclude": [
+    "**/*.spec.ts",
+    // Worker-only code; bundled separately by scripts/build-worker.mjs.
+    "src/lib/workers/offload.worker.ts",
+    "src/lib/workers/idb-cache.ts"
+  ]
 }
