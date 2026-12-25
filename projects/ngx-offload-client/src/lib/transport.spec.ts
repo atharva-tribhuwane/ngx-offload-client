@@ -55,7 +55,7 @@ describe('WorkerTransport', () => {
     await vi.waitFor(() => expect(later).toEqual(fresh));
     expect(pending).toEqual(fresh);
     expect(FakeWorker.last.terminate).toHaveBeenCalled();
-    // A fresh call has nothing to clear: the fallback has no cache of its own.
+    // jsdom has no IndexedDB, so there is nothing left for the fallback to clear.
     await expect(transport.clearCache()).resolves.toBeUndefined();
   });
 
@@ -134,6 +134,70 @@ describe('WorkerTransport', () => {
       { type: 'INVALIDATE', id: 1, key: 'GET https://api.test/items' },
       { type: 'INVALIDATE', id: 2, prefix: 'GET https://api.test/' },
     ]);
+  });
+
+  it('edits IndexedDB itself once the worker is gone, instead of claiming success', async () => {
+    const edits: unknown[] = [];
+    const db = {
+      close: vi.fn(),
+      transaction: () => {
+        const tx = {
+          oncomplete: null as (() => void) | null,
+          objectStore: () => ({
+            clear: () => edits.push('clear'),
+            delete: (query: unknown) => edits.push(query),
+          }),
+        };
+        setTimeout(() => tx.oncomplete?.());
+        return tx;
+      },
+    };
+    vi.stubGlobal('indexedDB', {
+      open: () => {
+        const open = { result: db, onsuccess: null as (() => void) | null };
+        setTimeout(() => open.onsuccess?.());
+        return open;
+      },
+    });
+    vi.stubGlobal('IDBKeyRange', { bound: (lower: string, upper: string) => ({ lower, upper }) });
+    const transport = createTransport({ dbName: 'db', maxEntries: 0 });
+    FakeWorker.last.dispatchEvent(new Event('error'));
+
+    // The worker may have written entries before it died; logout must still remove them.
+    await transport.clearCache();
+    await transport.invalidate({ key: 'GET /a' });
+    await transport.invalidate({ prefix: 'GET /api/' });
+
+    expect(edits).toEqual(['clear', 'GET /a', { lower: 'GET /api/', upper: 'GET /api/\uffff' }]);
+    expect(db.close).toHaveBeenCalledTimes(3);
+  });
+
+  it('treats storage it cannot open as empty, unless a newer version still holds entries', async () => {
+    const failingOpen = (name: string) => ({
+      open: () => {
+        const open = { error: new DOMException('', name), onerror: null as (() => void) | null };
+        setTimeout(() => open.onerror?.());
+        return open;
+      },
+    });
+    const transport = createTransport({ dbName: 'db', maxEntries: 0 });
+    FakeWorker.last.dispatchEvent(new Event('error'));
+
+    // IndexedDB turned off (Firefox), blocked, or refused in private mode: logout must still work.
+    vi.stubGlobal('indexedDB', null);
+    await expect(transport.clearCache()).resolves.toBeUndefined();
+    vi.stubGlobal('indexedDB', {
+      open: () => {
+        throw new DOMException('', 'SecurityError');
+      },
+    });
+    await expect(transport.clearCache()).resolves.toBeUndefined();
+    vi.stubGlobal('indexedDB', failingOpen('UnknownError'));
+    await expect(transport.invalidate({ key: 'GET /a' })).resolves.toBeUndefined();
+
+    // A newer release's database is still on disk, entries and all.
+    vi.stubGlobal('indexedDB', failingOpen('VersionError'));
+    await expect(transport.clearCache()).rejects.toMatchObject({ name: 'VersionError' });
   });
 
   it('reports a cache operation the dying worker never ran', async () => {

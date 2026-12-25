@@ -9,6 +9,14 @@ import {
   WorkerRequest,
 } from './protocol';
 
+/**
+ * IndexedDB version of the cache. Bump when the stored shape changes: the worker's upgrade wipes
+ * all stores, which is acceptable because everything in there can be re-fetched. Shared with the
+ * main thread, which edits the same database when there is no worker to do it.
+ */
+export const CACHE_DB_VERSION = 1;
+export const CACHE_STORE = 'entries';
+
 export interface CacheEntry {
   key: string;
   /** Raw response text; parsed on read so freshness can be checked with a plain string compare. */

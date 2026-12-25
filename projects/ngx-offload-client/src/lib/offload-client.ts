@@ -178,7 +178,15 @@ export class OffloadClient {
     let method: HttpMethod = 'GET';
     const start = this.isBrowser
       ? (listener: OffloadListener) => {
-          const next = compute ? untracked(compute) : (request as OffloadRequest);
+          let next: OffloadRequest;
+          try {
+            next = compute ? untracked(compute) : (request as OffloadRequest);
+          } catch (err) {
+            // A factory that throws (e.g. reading a field of a null signal) must end in `error`,
+            // not leave the resource loading forever.
+            listener({ type: 'ERROR', error: { message: errorMessage(err) } });
+            return () => {};
+          }
           method = next.method ?? 'GET';
           return this.send(next, listener);
         }
@@ -211,8 +219,14 @@ export class OffloadClient {
       let running: OffloadRequest | null = null;
       effect(
         () => {
-          const next = compute();
-          if (next === running) return;
+          let next: OffloadRequest | null;
+          try {
+            next = compute();
+          } catch {
+            // reload() reads it again and reports the error on the resource.
+            next = null;
+          }
+          if (next !== null && next === running) return;
           running = next;
           untracked(() => ref.reload());
         },

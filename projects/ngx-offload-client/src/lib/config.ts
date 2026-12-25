@@ -56,7 +56,12 @@ export const OFFLOAD_CLIENT_CONFIG = new InjectionToken<ResolvedOffloadClientCon
 
 /** Configures `OffloadClient`. Optional; without it the defaults apply. */
 export function provideOffloadClient(config: OffloadClientConfig = {}): EnvironmentProviders {
+  // Spreading `{ maxEntries: undefined }` would erase the default (turning eviction off), so
+  // fields left `undefined` are dropped first. `null` is a real value for `ttl` and `timeout`.
+  const given = Object.fromEntries(
+    Object.entries(config).filter(([, value]) => value !== undefined),
+  );
   return makeEnvironmentProviders([
-    { provide: OFFLOAD_CLIENT_CONFIG, useValue: { ...DEFAULT_CONFIG, ...config } },
+    { provide: OFFLOAD_CLIENT_CONFIG, useValue: { ...DEFAULT_CONFIG, ...given } },
   ]);
 }

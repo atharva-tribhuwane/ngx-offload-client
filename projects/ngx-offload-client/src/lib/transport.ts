@@ -1,4 +1,4 @@
-import { executeRequest } from './core/execute-request';
+import { CACHE_DB_VERSION, CACHE_STORE, executeRequest } from './core/execute-request';
 import {
   IDEMPOTENT_METHODS,
   InvalidateTarget,
@@ -35,7 +35,7 @@ export function createTransport(options: TransportOptions): Transport {
       // e.g. a CSP without `worker-src blob:` that throws synchronously.
     }
   }
-  return new MainThreadTransport();
+  return new MainThreadTransport(options.dbName);
 }
 
 interface Pending {
@@ -49,6 +49,7 @@ interface Pending {
 class WorkerTransport implements Transport {
   private readonly scriptUrl: string;
   private readonly worker: Worker;
+  private readonly dbName: string;
   private readonly pending = new Map<number, Pending>();
   private fallback: MainThreadTransport | null = null;
   private nextId = 1;
@@ -56,6 +57,7 @@ class WorkerTransport implements Transport {
   private started = false;
 
   constructor(options: TransportOptions) {
+    this.dbName = options.dbName;
     this.scriptUrl = URL.createObjectURL(
       new Blob([OFFLOAD_WORKER_SOURCE], { type: 'text/javascript' }),
     );
@@ -152,7 +154,7 @@ class WorkerTransport implements Transport {
     if (this.fallback) return;
     this.worker.terminate();
     URL.revokeObjectURL(this.scriptUrl);
-    const fallback = (this.fallback = new MainThreadTransport());
+    const fallback = (this.fallback = new MainThreadTransport(this.dbName));
     for (const [id, entry] of this.pending) {
       if (!entry.request) {
         this.pending.delete(id);
@@ -195,6 +197,8 @@ class WorkerTransport implements Transport {
 class MainThreadTransport implements Transport {
   private readonly controllers = new Set<AbortController>();
 
+  constructor(private readonly dbName: string) {}
+
   send(request: WorkerRequest, listener: OffloadListener): () => void {
     const controller = new AbortController();
     this.controllers.add(controller);
@@ -204,13 +208,61 @@ class MainThreadTransport implements Transport {
     return () => controller.abort();
   }
 
-  // The fallback has no cache, so there is nothing to remove.
-  async invalidate(_target: InvalidateTarget): Promise<void> {}
+  // The fallback never writes to the cache, but a worker may have before it died (or in an earlier
+  // session), so these still edit IndexedDB rather than report success for entries left behind.
+  invalidate(target: InvalidateTarget): Promise<void> {
+    return editCacheStore(this.dbName, (store) =>
+      store.delete(
+        'key' in target ? target.key : IDBKeyRange.bound(target.prefix, `${target.prefix}\uffff`),
+      ),
+    );
+  }
 
-  async clearCache(): Promise<void> {}
+  clearCache(): Promise<void> {
+    return editCacheStore(this.dbName, (store) => store.clear());
+  }
 
   destroy(): void {
     for (const controller of this.controllers) controller.abort();
     this.controllers.clear();
   }
+}
+
+/** Runs `edit` on the worker's cache store from the main thread, in one readwrite transaction. */
+function editCacheStore(dbName: string, edit: (store: IDBObjectStore) => void): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let open: IDBOpenDBRequest;
+    try {
+      // `null` when the user turned IndexedDB off (Firefox); `open()` throws where it is blocked.
+      if (typeof indexedDB === 'undefined' || !indexedDB) return resolve();
+      open = indexedDB.open(dbName, CACHE_DB_VERSION);
+    } catch {
+      return resolve();
+    }
+    // No database at this version means nothing was ever cached by it. Abort instead of creating
+    // an empty one: the worker would then open it without running its upgrade, and find no store.
+    open.onupgradeneeded = () => open.transaction?.abort();
+    // Storage the browser won't open (blocked, private mode, our own abort above) never held
+    // entries either: the worker runs uncached in the same case and reports its clear as done.
+    // Only a newer version on disk means entries were left behind.
+    open.onerror = () => (open.error?.name === 'VersionError' ? reject(open.error) : resolve());
+    open.onsuccess = () => {
+      const db = open.result;
+      try {
+        const tx = db.transaction(CACHE_STORE, 'readwrite');
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+        tx.onabort = () => {
+          db.close();
+          reject(tx.error);
+        };
+        edit(tx.objectStore(CACHE_STORE));
+      } catch (err) {
+        db.close();
+        reject(err);
+      }
+    };
+  });
 }

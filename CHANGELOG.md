@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-26
+
 ### Added
 
 - Reactive requests: `resource()` accepts `() => OffloadRequest` and re-fetches whenever a signal it reads changes, keeping the previous value until the new response arrives.
@@ -33,6 +35,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `clearCache()` and `invalidate()` left in-flight requests joinable, so a request made just after a logout could share one that started before it and be handed the previous user's data. Those requests are no longer shared, though they still finish for the callers that asked.
 - A response fetched before an `invalidate()` could be written back to IndexedDB after it, putting the stale entry straight back. `invalidate()` now records when each key and prefix was dropped, the way `clearCache()` already did for the whole cache.
 - `invalidate()` resolved without doing anything once the client's injector was destroyed, so code that invalidates after a mutation was told stale data was gone while it was still in IndexedDB. It rejects now, like `clearCache()`.
+- After the worker fell back to the main thread, `clearCache()` and `invalidate()` resolved without touching IndexedDB, so entries the worker had written survived a logout. The fallback now edits IndexedDB itself.
+- A config field passed as `undefined` erased its default: `provideOffloadClient({ maxEntries: undefined })` turned eviction off. Such fields now keep their defaults.
 
 ## [1.0.0] - 2026-12-06
 
@@ -49,5 +53,6 @@ First public release.
 - Automatic cancellation when the owning component or injector is destroyed.
 - Server-side rendering support: resources stay `idle` on the server.
 
-[Unreleased]: https://github.com/atharva-tribhuwane/ngx-offload-client/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/atharva-tribhuwane/ngx-offload-client/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/atharva-tribhuwane/ngx-offload-client/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/atharva-tribhuwane/ngx-offload-client/releases/tag/v1.0.0
