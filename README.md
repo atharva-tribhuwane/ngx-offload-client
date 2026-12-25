@@ -154,7 +154,7 @@ Register `provideOffloadClient()` in the application's root providers. `OffloadC
 | `url`          | (required)            | Absolute, or relative to `baseUrl`.                                                                                         |
 | `method`       | `'GET'`               | `GET`, `POST`, `PUT`, `PATCH` or `DELETE`.                                                                                  |
 | `headers`      | none                  | Merged over the configured headers.                                                                                         |
-| `body`         | none                  | A string, `Blob`, `ArrayBuffer` or typed array is sent as-is; anything else is sent as JSON. Must be structured-cloneable (`FormData` is not). |
+| `body`         | none                  | A string, `Blob`, `ArrayBuffer` or typed array is sent as-is; a `FormData` or `URLSearchParams` is encoded on the main thread first (neither can be posted to a worker); anything else is sent as JSON. |
 | `credentials`  | from config           | Fetch `credentials` mode for this request.                                                                                  |
 | `responseType` | `'json'`              | `'json'` or `'text'`. An empty JSON body becomes `null`.                                                                    |
 | `cacheKey`     | `"GET <url>"` for GET | Other methods are cached only when a key is given. `false` disables caching.                                                |
@@ -181,7 +181,7 @@ Register `provideOffloadClient()` in the application's root providers. `OffloadC
 
 ### `OffloadClient.clearCache()`
 
-Deletes every cached response. Returns a `Promise<void>`.
+Deletes every cached response. Returns a `Promise<void>` that resolves once the cache is empty and **rejects if it could not be emptied** — including when the client's injector has already been destroyed, so a logout flow never mistakes "nothing happened" for "the cache is gone". On the server it resolves immediately, since there is no cache there.
 
 ### `OffloadError`
 

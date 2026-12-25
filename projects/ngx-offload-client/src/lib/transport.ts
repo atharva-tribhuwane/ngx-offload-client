@@ -1,5 +1,6 @@
 import { executeRequest } from './core/execute-request';
 import {
+  IDEMPOTENT_METHODS,
   isTerminal,
   MainToWorker,
   OffloadEvent,
@@ -9,6 +10,8 @@ import {
 import { OFFLOAD_WORKER_SOURCE } from './workers/offload-worker.source';
 
 export type OffloadListener = (event: OffloadEvent) => void;
+
+const DESTROYED_MESSAGE = 'The offload transport was destroyed before the operation finished';
 
 export interface Transport {
   /** Starts a request. Returns a function that aborts it. */
@@ -69,6 +72,9 @@ class WorkerTransport implements Transport {
     });
     // A blocked worker (e.g. by CSP) reports here, not by throwing in the constructor.
     this.worker.addEventListener('error', () => this.switchToMainThread());
+    // A reply that fails to deserialize is lost, and with it the only event the resource was
+    // waiting for, so treat it like a dead worker and re-run everything on the main thread.
+    this.worker.addEventListener('messageerror', () => this.switchToMainThread());
     this.post({ type: 'CONFIGURE', dbName: options.dbName, maxEntries: options.maxEntries });
   }
 
@@ -106,12 +112,22 @@ class WorkerTransport implements Transport {
 
   destroy(): void {
     this.fallback?.destroy();
-    this.pending.clear();
+    for (const [id, entry] of this.pending) {
+      this.pending.delete(id);
+      // A request listener belongs to a resource that is being torn down too, but a cache
+      // operation is awaited by application code that would otherwise never be resumed.
+      if (!entry.request) {
+        entry.listener({ type: 'ERROR', error: { message: DESTROYED_MESSAGE } });
+      }
+    }
     this.worker.terminate();
     URL.revokeObjectURL(this.scriptUrl);
   }
 
-  /** Runs pending and future requests on the main thread, without caching. */
+  /**
+   * Runs future requests on the main thread, without caching, and re-sends the pending ones that
+   * can be repeated safely.
+   */
   private switchToMainThread(): void {
     if (this.fallback) return;
     this.worker.terminate();
@@ -121,6 +137,20 @@ class WorkerTransport implements Transport {
       if (!entry.request) {
         this.pending.delete(id);
         entry.listener({ type: 'CLEARED' });
+        continue;
+      }
+      if (!IDEMPOTENT_METHODS.includes(entry.request.method)) {
+        // Nothing here says whether the worker got as far as sending it, so repeating a POST or
+        // PATCH could place a second order. Report it and let the caller decide.
+        this.pending.delete(id);
+        entry.listener({
+          type: 'ERROR',
+          error: {
+            message:
+              `The offload worker stopped while a ${entry.request.method} request was in flight. ` +
+              'It may already have been sent, so it was not repeated.',
+          },
+        });
         continue;
       }
       entry.abort = fallback.send(entry.request, (event) => {

@@ -5,6 +5,12 @@
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 
+/**
+ * Methods that can be repeated without changing the result beyond the first call, and so are safe
+ * to send again when there is no way to tell whether the first attempt went out.
+ */
+export const IDEMPOTENT_METHODS: readonly HttpMethod[] = ['GET', 'PUT', 'DELETE'];
+
 export type ResponseType = 'json' | 'text';
 
 /** A fully resolved request, ready to be executed by the worker. */

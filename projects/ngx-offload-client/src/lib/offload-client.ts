@@ -12,9 +12,12 @@ import {
   signal,
 } from '@angular/core';
 import { OFFLOAD_CLIENT_CONFIG } from './config';
+import { encodeBody } from './core/body';
 import { HttpMethod, isTerminal, OffloadEvent, ResponseType, WorkerRequest } from './core/protocol';
 import { OffloadError } from './offload-error';
 import { createTransport, OffloadListener, Transport } from './transport';
+
+const DESTROYED_MESSAGE = 'OffloadClient has been destroyed';
 
 export interface OffloadRequest {
   /** Absolute, or relative to `baseUrl` / the document base URI. */
@@ -23,8 +26,9 @@ export interface OffloadRequest {
   /** Merged over the configured default headers. */
   headers?: Record<string, string>;
   /**
-   * A string, Blob, ArrayBuffer or typed array is sent as-is; anything else is JSON-encoded inside
-   * the worker. Must be structured-cloneable (FormData is not).
+   * A string, Blob, ArrayBuffer or typed array is sent as-is; a FormData or URLSearchParams is
+   * encoded first, on the main thread, because neither can be posted to the worker; anything else
+   * is JSON-encoded inside the worker. Must be structured-cloneable, or one of those two.
    */
   body?: unknown;
   credentials?: RequestCredentials;
@@ -75,9 +79,11 @@ export class OffloadClient {
   private readonly document = inject(DOCUMENT);
   private readonly isBrowser = isPlatformBrowser(inject(PLATFORM_ID));
   private transportInstance: Transport | null = null;
+  private destroyed = false;
 
   constructor() {
     inject(DestroyRef).onDestroy(() => {
+      this.destroyed = true;
       this.transportInstance?.destroy();
       this.transportInstance = null;
     });
@@ -108,9 +114,17 @@ export class OffloadClient {
     return ref;
   }
 
-  /** Deletes every cached response, e.g. on logout. */
+  /**
+   * Deletes every cached response, e.g. on logout. Resolves once the cache is empty, and rejects
+   * if it could not be emptied — including when the client has already been destroyed, since a
+   * logout flow that treats a resolved promise as "the cache is gone" would be wrong.
+   *
+   * On the server it resolves immediately: there is no cache there to clear.
+   */
   clearCache(): Promise<void> {
-    return this.isBrowser ? this.transport.clearCache() : Promise.resolve();
+    if (!this.isBrowser) return Promise.resolve();
+    if (this.destroyed) return Promise.reject(new Error(DESTROYED_MESSAGE));
+    return this.transport.clearCache();
   }
 
   private get transport(): Transport {
@@ -121,6 +135,12 @@ export class OffloadClient {
   }
 
   private send(request: OffloadRequest, listener: OffloadListener): () => void {
+    if (this.destroyed) {
+      // Only reachable from a `manualCleanup` resource that outlived the injector: starting a
+      // worker here would leave one running with nothing left to terminate it.
+      listener({ type: 'ERROR', error: { message: DESTROYED_MESSAGE } });
+      return () => {};
+    }
     try {
       return this.transport.send(this.resolveRequest(request), listener);
     } catch (err) {
@@ -145,7 +165,8 @@ export class OffloadClient {
       url,
       method,
       headers: { ...defaultHeaders, ...request.headers },
-      body: request.body,
+      // FormData and URLSearchParams cannot be posted to the worker, so they are encoded here.
+      body: encodeBody(request.body),
       credentials: request.credentials ?? this.config.credentials,
       responseType: request.responseType ?? 'json',
       cacheKey,

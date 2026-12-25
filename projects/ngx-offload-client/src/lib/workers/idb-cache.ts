@@ -57,8 +57,12 @@ export class IdbCache implements ResponseCache {
       let excess = (await tx.store.count()) - this.maxEntries;
       let cursor = await tx.store.index('storedAt').openCursor();
       while (cursor && excess > 0) {
-        await cursor.delete();
-        excess--;
+        // `storedAt` is when the request started, so the entry just written is not necessarily
+        // the newest one in the index. Skipping it keeps a write from evicting itself.
+        if (cursor.value.key !== entry.key) {
+          await cursor.delete();
+          excess--;
+        }
         cursor = await cursor.continue();
       }
     }

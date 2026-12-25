@@ -29,7 +29,10 @@ const request: WorkerRequest = {
 describe('WorkerTransport', () => {
   beforeEach(() => {
     vi.stubGlobal('Worker', FakeWorker);
-    vi.stubGlobal('fetch', vi.fn(async () => new Response('[1]')));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('[1]')),
+    );
     vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:test');
     vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
   });
@@ -53,5 +56,55 @@ describe('WorkerTransport', () => {
     expect(pending).toEqual(fresh);
     expect(FakeWorker.last.terminate).toHaveBeenCalled();
     await expect(transport.clearCache()).resolves.toBeUndefined();
+  });
+
+  it('does not repeat a pending POST on the main thread when the worker dies', async () => {
+    const transport = createTransport({ dbName: 'db', maxEntries: 0 });
+    const read: OffloadEvent[] = [];
+    const write: OffloadEvent[] = [];
+    transport.send(request, (e) => read.push(e));
+    transport.send({ ...request, method: 'POST', body: '{}', cacheKey: null }, (e) =>
+      write.push(e),
+    );
+
+    FakeWorker.last.dispatchEvent(new Event('error'));
+
+    await vi.waitFor(() => expect(read).toEqual([{ type: 'FRESH_DATA', payload: [1] }]));
+    expect(write).toEqual([
+      { type: 'ERROR', error: { message: expect.stringContaining('may already have been sent') } },
+    ]);
+    // Only the GET went out again.
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a pending clearCache() when the transport is destroyed', async () => {
+    const transport = createTransport({ dbName: 'db', maxEntries: 0 });
+    const cleared = transport.clearCache();
+
+    transport.destroy();
+
+    await expect(cleared).rejects.toThrow(/destroyed/);
+  });
+
+  it('delivers a CLEARED reply to the caller that asked for it', async () => {
+    const transport = createTransport({ dbName: 'db', maxEntries: 0 });
+    const cleared = transport.clearCache();
+
+    const clear = FakeWorker.last.posted.at(-1) as { id: number };
+    FakeWorker.last.dispatchEvent(
+      Object.assign(new Event('message'), { data: { type: 'CLEARED', id: clear.id } }),
+    );
+
+    await expect(cleared).resolves.toBeUndefined();
+  });
+
+  it('recovers on the main thread when a worker reply cannot be deserialized', async () => {
+    const transport = createTransport({ dbName: 'db', maxEntries: 0 });
+    const events: OffloadEvent[] = [];
+    transport.send(request, (e) => events.push(e));
+
+    FakeWorker.last.dispatchEvent(new Event('messageerror'));
+
+    await vi.waitFor(() => expect(events).toEqual([{ type: 'FRESH_DATA', payload: [1] }]));
   });
 });

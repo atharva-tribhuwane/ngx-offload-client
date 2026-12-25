@@ -185,7 +185,9 @@ In `OffloadResourceRef.reload()`:
 | `responseType` | defaults to `'json'` |
 | `ttl` | request value if not `undefined` (so `null` is a valid override) → config |
 
-If anything throws here or while posting (e.g. `DataCloneError` for a `FormData` body), `send()` catches it and delivers an `ERROR` event instead of throwing, so the resource ends in `status = 'error'`.
+A `FormData` or `URLSearchParams` body is encoded into a `Blob` by [core/body.ts](projects/ngx-offload-client/src/lib/core/body.ts) before the request is posted, because neither type is structured-cloneable. The encoding follows the `multipart/form-data` serializer in the HTML standard, and the boundary is lowercase: `fetch` reads the `Content-Type` off `blob.type`, which the `Blob` constructor lowercases, so a boundary with capitals would not match the one written into the body.
+
+If anything throws here or while posting (e.g. `DataCloneError` for a body holding a function), `send()` catches it and delivers an `ERROR` event instead of throwing, so the resource ends in `status = 'error'`.
 
 ### 4.5 Transport selection (first use only)
 
@@ -206,7 +208,7 @@ Worker and Blob exist?
 `WorkerTransport` constructor:
 
 1. `URL.createObjectURL(new Blob([OFFLOAD_WORKER_SOURCE]))` → `new Worker(blobUrl)`.
-2. Attaches a `message` listener (routes replies by id) and an `error` listener. Most browsers report a blocked or failed worker with this event instead of throwing in the constructor. On `error`, the worker is terminated, a `MainThreadTransport` takes over, pending requests are re-sent through it (pending clears resolve), and every later `send()`/`clearCache()` goes to it.
+2. Attaches a `message` listener (routes replies by id) and an `error` listener. Most browsers report a blocked or failed worker with this event instead of throwing in the constructor. On `error`, the worker is terminated, a `MainThreadTransport` takes over, and every later `send()`/`clearCache()` goes to it. Pending **idempotent** requests (`GET`, `PUT`, `DELETE`) are re-sent through it; a pending `POST` or `PATCH` is failed with an `ERROR` instead, because nothing on the main thread can tell whether the worker got as far as sending it and a repeat could place a second order.
 3. Posts `CONFIGURE { dbName, maxEntries }` **before any request**. `postMessage` is ordered, so the worker always configures its cache first.
 
 ### 4.6 Sending to the worker
@@ -265,7 +267,7 @@ Worker and Blob exist?
 Details worth knowing:
 
 - **Raw text is cached, not parsed objects.** This makes "did anything change?" a cheap string comparison (`text === cachedText`) and avoids posting a duplicate payload across threads when nothing changed. The entry is parsed on read.
-- **Expired entries are skipped, not deleted.** They're overwritten after the next successful fetch.
+- **Expired entries are skipped, not deleted.** `ttl` is per request, so "expired" is only true for the reader that asked; deleting would let a short-ttl screen take away what a long-ttl screen still shows offline. The entry is overwritten under the same key after the next successful fetch anyway.
 - **Corrupt entries** (unparseable) are deleted, and the request falls through to the network.
 - **Cache write happens after delivery**, so a slow or failing IndexedDB never delays or breaks the response. Errors from `get`/`put`/`delete` are all swallowed.
 - **HTTP errors and network errors never write to the cache**, so a good cached entry is never replaced by an error.
@@ -352,7 +354,8 @@ Even if one slipped through, the stale token check in OffloadResourceRef drops i
 
 ```
 OffloadClient.clearCache()
-  ├─ server → resolves immediately
+  ├─ server → resolves immediately (there is no cache there)
+  ├─ client already destroyed → rejects (nothing was cleared, so it must not look like success)
   └─ browser → transport.clearCache()
         WorkerTransport: id, listener → post CLEAR{id}
            worker: (await cachePromise)?.clear() → reply CLEARED (or ERROR)
@@ -364,7 +367,7 @@ OffloadClient.clearCache()
 
 ## 6. The message protocol
 
-Defined in [core/protocol.ts](projects/ngx-offload-client/src/lib/core/protocol.ts). Everything must survive `structuredClone` (no functions, no class instances like `Error` or `FormData`).
+Defined in [core/protocol.ts](projects/ngx-offload-client/src/lib/core/protocol.ts). Everything must survive `structuredClone` (no functions, no class instances like `Error`, `FormData` or `URLSearchParams`; `Blob`, `ArrayBuffer` and typed arrays are fine).
 
 **Main → Worker (`MainToWorker`)**
 
@@ -424,7 +427,7 @@ The public API and signals behave identically; only caching and the threading be
 |---|---|
 | A resource's in-flight request | `reload()` (replaced), `destroy()`, or the owning injector's `DestroyRef` (e.g. component destroyed). With `manualCleanup: true`, only when you call `destroy()`. |
 | The worker + Blob URL | When the root injector holding `OffloadClient` is destroyed (`DestroyRef` in the constructor → `transport.destroy()` → `worker.terminate()` + `URL.revokeObjectURL`). |
-| Pending requests on worker failure | Worker `error` event → worker terminated, Blob URL revoked, pending requests re-sent on the main thread. |
+| Pending requests on worker failure | Worker `error` event → worker terminated, Blob URL revoked, pending idempotent requests re-sent on the main thread; pending `POST`/`PATCH` failed, not repeated. |
 | After `destroy()` | `destroyed = true`; `reload()` becomes a no-op; status goes `loading → idle` if it was loading. |
 
 ---
@@ -464,7 +467,7 @@ Run with `npm test` (Angular's `@angular/build:unit-test` builder with **Vitest*
 | Spec | Covers |
 |---|---|
 | [core/execute-request.spec.ts](projects/ngx-offload-client/src/lib/core/execute-request.spec.ts) | The lifecycle in isolation with a fake `ResponseCache` and mocked `fetch`: no-cache path, cache-then-fresh, `NOT_MODIFIED`, falsy cached values, TTL expiry, corrupt entries, cache read/write failures, HTTP errors (no caching), network/parse errors, abort, empty JSON → `null`, text responses, body encoding. |
-| [transport.spec.ts](projects/ngx-offload-client/src/lib/transport.spec.ts) | `WorkerTransport` with a fake `Worker`: after an `error` event, pending and later requests finish on the main thread and `clearCache()` resolves. |
+| [transport.spec.ts](projects/ngx-offload-client/src/lib/transport.spec.ts) | `WorkerTransport` with a fake `Worker`: after an `error` event, pending and later idempotent requests finish on the main thread, a pending `POST` is failed rather than repeated, and `clearCache()` resolves. |
 | [workers/idb-cache.spec.ts](projects/ngx-offload-client/src/lib/workers/idb-cache.spec.ts) | `IdbCache` with a fake database: a `put()` from a request that started before `clear()` is skipped. |
 | [offload-client.spec.ts](projects/ngx-offload-client/src/lib/offload-client.spec.ts) | The service and signals through `TestBed`: loading into signals, `baseUrl` + header merging, `OffloadError` mapping, setup failures surface as errors, `reload()` cancellation, cleanup on injector destroy, injection-context requirement, SSR `idle`. jsdom has no real Worker, so these exercise the `MainThreadTransport` path. |
 

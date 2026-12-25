@@ -1,17 +1,76 @@
 import { IdbCache } from './idb-cache';
+import type { CacheEntry } from '../core/execute-request';
+
+/** Minimal stand-in for the `idb` transaction API used by `IdbCache`. */
+function fakeDb(entries: CacheEntry[] = []) {
+  const rows = new Map(entries.map((entry) => [entry.key, entry]));
+  const byStoredAt = () => [...rows.values()].sort((a, b) => a.storedAt - b.storedAt);
+
+  const openCursor = async () => {
+    const ordered = byStoredAt();
+    let index = -1;
+    const cursor = {
+      get value() {
+        return ordered[index];
+      },
+      async delete() {
+        rows.delete(ordered[index].key);
+      },
+      async continue() {
+        return ++index < ordered.length ? cursor : undefined;
+      },
+    };
+    return cursor.continue();
+  };
+
+  const store = {
+    put: vi.fn(async (entry: CacheEntry) => rows.set(entry.key, entry)),
+    count: async () => rows.size,
+    index: () => ({ openCursor }),
+  };
+
+  return {
+    rows,
+    db: {
+      clear: vi.fn(async () => rows.clear()),
+      transaction: vi.fn(() => ({ store, done: Promise.resolve() })),
+    },
+    store,
+  };
+}
+
+const entry = (key: string, storedAt: number): CacheEntry => ({ key, text: key, storedAt });
 
 describe('IdbCache', () => {
   it('ignores responses from requests that started before clear()', async () => {
-    const tx = { store: { put: vi.fn(async () => 'k') }, done: Promise.resolve() };
-    const db = { clear: vi.fn(async () => {}), transaction: vi.fn(() => tx) };
+    const { db, store } = fakeDb();
     const cache = new IdbCache(db as never, 0);
 
     const startedBeforeClear = Date.now() - 1;
     await cache.clear();
     await cache.put({ key: 'k', text: 'previous user', storedAt: startedBeforeClear });
-    expect(tx.store.put).not.toHaveBeenCalled();
+    expect(store.put).not.toHaveBeenCalled();
 
     await cache.put({ key: 'k', text: 'next user', storedAt: Date.now() + 1 });
-    expect(tx.store.put).toHaveBeenCalledTimes(1);
+    expect(store.put).toHaveBeenCalledTimes(1);
+  });
+
+  it('evicts the oldest entries once the limit is exceeded', async () => {
+    const { db, rows } = fakeDb([entry('a', 10), entry('b', 20), entry('c', 30)]);
+    const cache = new IdbCache(db as never, 3);
+
+    await cache.put(entry('d', 40));
+
+    expect([...rows.keys()]).toEqual(['b', 'c', 'd']);
+  });
+
+  it('does not evict the entry it just wrote, even when it is the oldest', async () => {
+    const { db, rows } = fakeDb([entry('a', 20), entry('b', 30), entry('c', 40)]);
+    const cache = new IdbCache(db as never, 3);
+
+    // `storedAt` is the request's start time, so a slow response can be the oldest entry.
+    await cache.put(entry('slow', 10));
+
+    expect([...rows.keys()].sort()).toEqual(['b', 'c', 'slow']);
   });
 });

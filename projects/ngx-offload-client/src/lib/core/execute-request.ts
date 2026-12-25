@@ -37,7 +37,11 @@ export async function executeRequest(
   let cachedText: string | undefined;
   if (cache && cacheKey !== null) {
     const entry = await cache.get(cacheKey).catch(() => undefined);
-    if (entry && (request.ttl === null || Date.now() - entry.storedAt <= request.ttl)) {
+    // An expired entry is skipped but left in place: `ttl` is per request, so "expired" is only
+    // true for this reader, and a screen with a short ttl must not delete what a screen with a
+    // longer one would still show offline. It costs nothing either way — the request below
+    // overwrites it under the same key, and if that request fails, keeping it is the point.
+    if (entry && !isExpired(entry, request.ttl)) {
       try {
         const payload = parseBody(entry.text, request.responseType);
         cachedText = entry.text;
@@ -87,6 +91,10 @@ export async function executeRequest(
   }
 }
 
+function isExpired(entry: CacheEntry, ttl: number | null): boolean {
+  return ttl !== null && Date.now() - entry.storedAt > ttl;
+}
+
 function parseBody(text: string, responseType: ResponseType): unknown {
   if (responseType === 'text') return text;
   return text === '' ? null : JSON.parse(text);
@@ -112,6 +120,20 @@ function needsJsonEncoding(body: unknown): boolean {
     typeof body !== 'string' &&
     !(body instanceof Blob) &&
     !(body instanceof ArrayBuffer) &&
-    !ArrayBuffer.isView(body)
+    !ArrayBuffer.isView(body) &&
+    !isFormBody(body)
+  );
+}
+
+/**
+ * Neither type can be posted to the worker, so the client encodes both into a `Blob` before a
+ * request gets here (see `core/body.ts`). This stays as a guard: a request assembled by hand would
+ * otherwise be run through `JSON.stringify`, and neither type has own enumerable properties, so
+ * the body would silently go out as `{}`.
+ */
+function isFormBody(body: unknown): boolean {
+  return (
+    (typeof FormData !== 'undefined' && body instanceof FormData) ||
+    (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams)
   );
 }

@@ -115,4 +115,57 @@ describe('OffloadClient', () => {
     expect(res.status()).toBe('idle');
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it('does not start a new transport after the injector is destroyed', async () => {
+    const client = setup();
+    const res = client.resource({ url: '/items' }, { manualCleanup: true });
+    await vi.waitFor(() => expect(res.status()).toBe('resolved'));
+    fetchMock.mockClear();
+
+    TestBed.resetTestingModule();
+    res.reload();
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(res.status()).toBe('error');
+  });
+
+  it('rejects clearCache() after the injector is destroyed instead of claiming success', async () => {
+    const client = setup();
+    TestBed.resetTestingModule();
+
+    await expect(client.clearCache()).rejects.toThrow(/destroyed/);
+  });
+
+  it('encodes a FormData body into a cloneable Blob before posting it', async () => {
+    const body = new FormData();
+    body.append('name', 'ada');
+    const client = setup();
+
+    TestBed.runInInjectionContext(() => client.resource({ url: '/upload', method: 'POST', body }));
+
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    const sent = fetchMock.mock.calls[0][1].body as Blob;
+    expect(sent).toBeInstanceOf(Blob);
+    expect(sent.type).toMatch(/^multipart\/form-data;\s*boundary=/);
+    // The whole point: FormData itself throws DataCloneError on postMessage, a Blob does not.
+    expect(() => structuredClone(sent)).not.toThrow();
+    expect(await sent.text()).toContain('name="name"');
+  });
+
+  it('encodes a URLSearchParams body the way fetch would have', async () => {
+    const client = setup();
+
+    TestBed.runInInjectionContext(() =>
+      client.resource({
+        url: '/token',
+        method: 'POST',
+        body: new URLSearchParams({ grant_type: 'refresh_token' }),
+      }),
+    );
+
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    const sent = fetchMock.mock.calls[0][1].body as Blob;
+    expect(sent.type).toMatch(/^application\/x-www-form-urlencoded/);
+    expect(await sent.text()).toBe('grant_type=refresh_token');
+  });
 });
