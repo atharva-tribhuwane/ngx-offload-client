@@ -59,7 +59,7 @@ describe('WorkerTransport', () => {
     await expect(transport.clearCache()).resolves.toBeUndefined();
   });
 
-  it('does not repeat a pending POST on the main thread when the worker dies', async () => {
+  it('does not repeat a pending POST on the main thread when a running worker dies', async () => {
     const transport = createTransport({ dbName: 'db', maxEntries: 0 });
     const read: OffloadEvent[] = [];
     const write: OffloadEvent[] = [];
@@ -68,6 +68,7 @@ describe('WorkerTransport', () => {
       write.push(e),
     );
 
+    FakeWorker.last.dispatchEvent(Object.assign(new Event('message'), { data: { type: 'READY' } }));
     FakeWorker.last.dispatchEvent(new Event('error'));
 
     await vi.waitFor(() => expect(read).toEqual([{ type: 'FRESH_DATA', payload: [1] }]));
@@ -75,6 +76,20 @@ describe('WorkerTransport', () => {
       { type: 'ERROR', error: { message: expect.stringContaining('may already have been sent') } },
     ]);
     // Only the GET went out again.
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('re-sends a pending POST when the worker never started, e.g. blocked by CSP', async () => {
+    const transport = createTransport({ dbName: 'db', maxEntries: 0 });
+    const write: OffloadEvent[] = [];
+    transport.send({ ...request, method: 'POST', body: '{}', cacheKey: null }, (e) =>
+      write.push(e),
+    );
+
+    // No READY first: the script never ran, so the POST cannot have reached the network.
+    FakeWorker.last.dispatchEvent(new Event('error'));
+
+    await vi.waitFor(() => expect(write).toEqual([{ type: 'FRESH_DATA', payload: [1] }]));
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 

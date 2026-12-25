@@ -52,6 +52,8 @@ class WorkerTransport implements Transport {
   private readonly pending = new Map<number, Pending>();
   private fallback: MainThreadTransport | null = null;
   private nextId = 1;
+  /** Set by the worker's READY message. Until then it has not run, so nothing has been sent. */
+  private started = false;
 
   constructor(options: TransportOptions) {
     this.scriptUrl = URL.createObjectURL(
@@ -64,6 +66,10 @@ class WorkerTransport implements Transport {
       throw err;
     }
     this.worker.addEventListener('message', (event: MessageEvent<WorkerToMain>) => {
+      if (event.data.type === 'READY') {
+        this.started = true;
+        return;
+      }
       const { id, ...rest } = event.data;
       const offloadEvent = rest as OffloadEvent;
       const entry = this.pending.get(id);
@@ -140,7 +146,7 @@ class WorkerTransport implements Transport {
 
   /**
    * Runs future requests on the main thread, without caching, and re-sends the pending ones that
-   * can be repeated safely.
+   * can be repeated safely: all of them if the worker never started, otherwise only idempotent ones.
    */
   private switchToMainThread(): void {
     if (this.fallback) return;
@@ -159,9 +165,10 @@ class WorkerTransport implements Transport {
         });
         continue;
       }
-      if (!IDEMPOTENT_METHODS.includes(entry.request.method)) {
-        // Nothing here says whether the worker got as far as sending it, so repeating a POST or
-        // PATCH could place a second order. Report it and let the caller decide.
+      if (this.started && !IDEMPOTENT_METHODS.includes(entry.request.method)) {
+        // The worker was running, so it may have sent this already, and repeating a POST or
+        // PATCH could place a second order. Report it and let the caller decide. A worker that
+        // never started (blocked by CSP) sent nothing, so its requests are safe to re-send.
         this.pending.delete(id);
         entry.listener({
           type: 'ERROR',

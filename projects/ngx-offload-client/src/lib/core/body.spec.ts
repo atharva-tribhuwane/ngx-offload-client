@@ -51,6 +51,16 @@ describe('encodeBody', () => {
     ]);
   });
 
+  it('sends line breaks in names and text values as CRLF, like native FormData', async () => {
+    const body = new FormData();
+    body.append('a\nb', 'one\ntwo\rthree\r\nfour');
+
+    const text = await (encodeBody(body) as Blob).text();
+
+    // The name is normalized, then escaped; the value is normalized and sent as-is.
+    expect(text).toContain('name="a%0D%0Ab"\r\n\r\none\r\ntwo\r\nthree\r\nfour\r\n');
+  });
+
   it('encodes file fields with their filename and content type', async () => {
     const body = new FormData();
     body.append('doc', new File(['contents'], 'report.txt', { type: 'text/plain' }));

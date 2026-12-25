@@ -108,7 +108,8 @@ export type OffloadEvent =
   | { type: 'ERROR'; error: SerializedError }
   | { type: 'CLEARED' };
 
-export type WorkerToMain = OffloadEvent & { id: number };
+/** `READY` is posted once, when the worker script starts, before it can send any request. */
+export type WorkerToMain = (OffloadEvent & { id: number }) | { type: 'READY' };
 
 /** The message to report for a thrown value, which is not always an `Error`. */
 export function errorMessage(err: unknown): string {
