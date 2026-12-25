@@ -47,6 +47,10 @@ addEventListener('message', (event: MessageEvent<MainToWorker>) => {
   }
 });
 
+// Lets the main thread tell a worker that never ran (e.g. blocked by CSP) from one that may
+// already have sent a request.
+postMessage({ type: 'READY' } satisfies WorkerToMain);
+
 function handleRequest(id: number, request: WorkerRequest): void {
   let finished = false;
   const detach = inflight.join(

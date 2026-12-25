@@ -188,7 +188,7 @@ In `OffloadResourceRef.reload()`:
 | `responseType` | defaults to `'json'` |
 | `ttl` | request value if not `undefined` (so `null` is a valid override) → config |
 
-A `FormData` or `URLSearchParams` body is encoded into a `Blob` by [core/body.ts](projects/ngx-offload-client/src/lib/core/body.ts) before the request is posted, because neither type is structured-cloneable. The encoding follows the `multipart/form-data` serializer in the HTML standard, and the boundary is lowercase: `fetch` reads the `Content-Type` off `blob.type`, which the `Blob` constructor lowercases, so a boundary with capitals would not match the one written into the body.
+A `FormData` or `URLSearchParams` body is encoded into a `Blob` by [core/body.ts](projects/ngx-offload-client/src/lib/core/body.ts) before the request is posted, because neither type is structured-cloneable. The encoding follows the `multipart/form-data` serializer in the HTML standard (line breaks in names and text values become CRLF), and the boundary is lowercase: `fetch` reads the `Content-Type` off `blob.type`, which the `Blob` constructor lowercases, so a boundary with capitals would not match the one written into the body.
 
 If anything throws here or while posting (e.g. `DataCloneError` for a body holding a function), `send()` catches it and delivers an `ERROR` event instead of throwing, so the resource ends in `status = 'error'`.
 
@@ -211,7 +211,7 @@ Worker and Blob exist?
 `WorkerTransport` constructor:
 
 1. `URL.createObjectURL(new Blob([OFFLOAD_WORKER_SOURCE]))` → `new Worker(blobUrl)`.
-2. Attaches a `message` listener (routes replies by id) and an `error` listener. Most browsers report a blocked or failed worker with this event instead of throwing in the constructor. On `error`, the worker is terminated, a `MainThreadTransport` takes over, and every later `send()`/`clearCache()` goes to it. Pending **idempotent** requests (`GET`, `PUT`, `DELETE`) are re-sent through it; a pending `POST` or `PATCH` is failed with an `ERROR` instead, because nothing on the main thread can tell whether the worker got as far as sending it and a repeat could place a second order.
+2. Attaches a `message` listener (routes replies by id) and an `error` listener. Most browsers report a blocked or failed worker with this event instead of throwing in the constructor. On `error`, the worker is terminated, a `MainThreadTransport` takes over, and every later `send()`/`clearCache()` goes to it. If the worker never posted `READY` (it never ran, e.g. blocked by CSP), every pending request is re-sent through it, since none can have gone out. Otherwise only pending **idempotent** requests (`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`) are re-sent; a pending `POST` or `PATCH` is failed with an `ERROR` instead, because the worker may already have sent it and a repeat could place a second order.
 3. Posts `CONFIGURE { dbName, maxEntries }` **before any request**. `postMessage` is ordered, so the worker always configures its cache first.
 
 ### 4.6 Sending to the worker
@@ -281,7 +281,7 @@ Details worth knowing:
 - **Event guarantee:** at most one `CACHE_HIT`, then exactly one terminal event (`FRESH_DATA`, `NOT_MODIFIED`, `CACHE_ONLY` or `ERROR`), unless aborted.
 - **Retries.** The fetch is one `attemptFetch()` call inside a loop. Network failures and timeouts always qualify; HTTP responses only on the configured statuses. The delay is `delay * 2 ** (attempt - 1)` capped at `maxDelay`, or `Retry-After` when the server sent one, and the wait is abortable.
 - **Timeouts.** `startDeadline()` builds a signal that follows the caller's and also fires after `timeout` ms. It covers reading the body as well, and because the caller's signal is untouched a timeout stays distinguishable from an abort.
-- **Request body encoding:** strings, `Blob`, `ArrayBuffer`, typed arrays, `FormData` and `URLSearchParams` are sent as-is; anything else (`undefined` excluded) is `JSON.stringify`'d, and `Content-Type: application/json` is added unless a content-type header was already given (checked case-insensitively).
+- **Request body encoding:** strings, `Blob`, `ArrayBuffer` and typed arrays are sent as-is (a `FormData` or `URLSearchParams` arrives already encoded as a `Blob`, see `core/body.ts`); anything else (`undefined` excluded) is `JSON.stringify`'d, and `Content-Type: application/json` is added unless a content-type header was already given (checked case-insensitively).
 - **Response parsing:** `responseType: 'text'` → raw string; `'json'` → `JSON.parse`, with an empty body becoming `null`.
 
 ### 4.9 Back to the main thread
@@ -388,7 +388,7 @@ Defined in [core/protocol.ts](projects/ngx-offload-client/src/lib/core/protocol.
 | `CLEAR` | `id` | Wipe the cache store. |
 | `INVALIDATE` | `id`, `key` or `prefix` | Delete one entry, or every entry under a key prefix. |
 
-**Worker → Main (`WorkerToMain` = `OffloadEvent & { id }`)**
+**Worker → Main (`WorkerToMain` = `OffloadEvent & { id }`, or `READY`)**
 
 | Type | Terminal? | Meaning |
 |---|---|---|
@@ -398,6 +398,7 @@ Defined in [core/protocol.ts](projects/ngx-offload-client/src/lib/core/protocol.
 | `NOT_MODIFIED` | yes | Network response is byte-identical to the cached text already delivered. |
 | `ERROR` | yes | `SerializedError { message, status?, statusText?, body? }`. |
 | `CLEARED` | yes | Reply to `CLEAR` and to `INVALIDATE`. |
+| `READY` | — | Posted once when the worker script starts, with no `id`. Before it, no request can have reached the network. |
 
 Ids are allocated by `WorkerTransport` from one counter shared by requests and clears.
 
@@ -439,7 +440,7 @@ The public API and signals behave identically; only caching and the threading be
 |---|---|
 | A resource's in-flight request | `reload()` (replaced), `destroy()`, or the owning injector's `DestroyRef` (e.g. component destroyed). With `manualCleanup: true`, only when you call `destroy()`. |
 | The worker + Blob URL | When the root injector holding `OffloadClient` is destroyed (`DestroyRef` in the constructor → `transport.destroy()` → `worker.terminate()` + `URL.revokeObjectURL`). |
-| Pending requests on worker failure | Worker `error` event → worker terminated, Blob URL revoked, pending idempotent requests re-sent on the main thread; pending `POST`/`PATCH` failed, not repeated. |
+| Pending requests on worker failure | Worker `error` event → worker terminated, Blob URL revoked, pending requests re-sent on the main thread if the worker never started; otherwise only idempotent ones, and a pending `POST`/`PATCH` is failed, not repeated. |
 | After `destroy()` | `destroyed = true`; `reload()` becomes a no-op; status goes `loading → idle` if it was loading. |
 
 ---
@@ -479,7 +480,7 @@ Run with `npm test` (Angular's `@angular/build:unit-test` builder with **Vitest*
 | Spec | Covers |
 |---|---|
 | [core/execute-request.spec.ts](projects/ngx-offload-client/src/lib/core/execute-request.spec.ts) | The lifecycle in isolation with a fake `ResponseCache` and mocked `fetch`: no-cache path, cache-then-fresh, `NOT_MODIFIED`, falsy cached values, TTL expiry, corrupt entries, cache read/write failures, HTTP errors (no caching), network/parse errors, abort, empty JSON → `null`, text responses, body encoding. |
-| [transport.spec.ts](projects/ngx-offload-client/src/lib/transport.spec.ts) | `WorkerTransport` with a fake `Worker`: after an `error` event, pending and later idempotent requests finish on the main thread, a pending `POST` is failed rather than repeated, and `clearCache()` resolves. |
+| [transport.spec.ts](projects/ngx-offload-client/src/lib/transport.spec.ts) | `WorkerTransport` with a fake `Worker`: after an `error` event, pending and later idempotent requests finish on the main thread, a pending `POST` is failed rather than repeated once the worker has started (and re-sent if it never did), and `clearCache()` resolves. |
 | [workers/idb-cache.spec.ts](projects/ngx-offload-client/src/lib/workers/idb-cache.spec.ts) | `IdbCache` against an in-memory stand-in for the `idb` transaction API: writes from before a `clear()` are skipped, overflow eviction drops the oldest but never the key just written, a write from before an `invalidate()` of its key or its prefix is skipped, and prefix matching is by string. |
 | [core/inflight.spec.ts](projects/ngx-offload-client/src/lib/core/inflight.spec.ts) | `dedupeKey()` grouping and separation, and `InflightRequests`: one run for many listeners, no sharing for a request that writes, abort only when the last listener leaves, and `unshare()` keeping a later request from joining one the cache no longer holds. |
 | [params.spec.ts](projects/ngx-offload-client/src/lib/params.spec.ts) · [retry.spec.ts](projects/ngx-offload-client/src/lib/retry.spec.ts) | Query-string building (sorting, arrays, dates, existing query, fragment) and retry-shorthand expansion. |

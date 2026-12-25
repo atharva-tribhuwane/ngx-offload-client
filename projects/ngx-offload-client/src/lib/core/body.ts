@@ -31,9 +31,9 @@ function encodeFormData(body: FormData): Blob {
   const boundary = randomBoundary();
   const parts: BlobPart[] = [];
   for (const [name, value] of body as unknown as Iterable<[string, string | File]>) {
-    let header = `--${boundary}\r\nContent-Disposition: form-data; name="${escapeField(name)}"`;
+    let header = `--${boundary}\r\nContent-Disposition: form-data; name="${escapeField(toCrlf(name))}"`;
     if (typeof value === 'string') {
-      parts.push(`${header}\r\n\r\n`, value, '\r\n');
+      parts.push(`${header}\r\n\r\n`, toCrlf(value), '\r\n');
     } else {
       // `fetch` defaults a typeless part to application/octet-stream; do the same.
       header += `; filename="${escapeField(value.name)}"\r\n`;
@@ -45,6 +45,11 @@ function encodeFormData(body: FormData): Blob {
   }
   parts.push(`--${boundary}--\r\n`);
   return new Blob(parts, { type: `multipart/form-data; boundary=${boundary}` });
+}
+
+/** The HTML serializer sends every line break in a name or text value as CRLF, as native FormData does. */
+function toCrlf(value: string): string {
+  return value.replace(/\r\n|\r|\n/g, '\r\n');
 }
 
 /** Field names and filenames carry no escape syntax, so these three characters are percent-encoded. */
