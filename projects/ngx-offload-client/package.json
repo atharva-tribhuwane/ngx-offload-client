@@ -10,7 +10,11 @@
     "cache",
     "http",
     "offline",
-    "stale-while-revalidate"
+    "stale-while-revalidate",
+    "retry",
+    "offline-first",
+    "swr",
+    "data-fetching"
   ],
   "license": "MIT",
   "author": "Atharva Tribhuwane",

@@ -89,10 +89,13 @@ ngx-offload-client/
 | [config.ts](projects/ngx-offload-client/src/lib/config.ts) | Main | `OffloadClientConfig` interface, `DEFAULT_CONFIG`, the `OFFLOAD_CLIENT_CONFIG` injection token (defaults to `DEFAULT_CONFIG` via a root factory, so config is optional), and `provideOffloadClient()` which shallow-merges user config over the defaults. |
 | [offload-client.ts](projects/ngx-offload-client/src/lib/offload-client.ts) | Main | `OffloadClient` (root service): turns a user-friendly `OffloadRequest` into a fully resolved `WorkerRequest`, lazily creates the transport, and creates resources. `OffloadResourceRef`: holds the signals and maps incoming events to signal updates. |
 | [offload-error.ts](projects/ngx-offload-client/src/lib/offload-error.ts) | Main | `OffloadError extends Error`. Rebuilt from a `SerializedError` (real `Error` objects can't cross `postMessage` cleanly). Carries `status`, `statusText`, `body`. |
-| [transport.ts](projects/ngx-offload-client/src/lib/transport.ts) | Main | The `Transport` abstraction (`send`, `clearCache`, `destroy`) and its two implementations. `createTransport()` picks one. |
+| [params.ts](projects/ngx-offload-client/src/lib/params.ts) | Main | `withParams()`: appends `params` to a URL with sorted keys, so equivalent parameters produce one cache key. |
+| [retry.ts](projects/ngx-offload-client/src/lib/retry.ts) | Main | `resolveRetry()`: expands the `OffloadRetry` shorthand into the `RetryPolicy` the worker runs on. |
+| [transport.ts](projects/ngx-offload-client/src/lib/transport.ts) | Main | The `Transport` abstraction (`send`, `invalidate`, `clearCache`, `destroy`) and its two implementations. `createTransport()` picks one. |
 | [core/protocol.ts](projects/ngx-offload-client/src/lib/core/protocol.ts) | Both | The contract between threads: `WorkerRequest`, `MainToWorker`, `OffloadEvent`, `WorkerToMain`, `SerializedError`, and `isTerminal()`. Everything must be structured-cloneable. |
-| [core/execute-request.ts](projects/ngx-offload-client/src/lib/core/execute-request.ts) | Both | `executeRequest()`: the cache → fetch → compare → cache-write lifecycle. Also defines the `ResponseCache` interface and `CacheEntry`, plus body/header encoding helpers. |
-| [workers/offload.worker.ts](projects/ngx-offload-client/src/lib/workers/offload.worker.ts) | Worker | Worker entry. Routes `CONFIGURE` / `REQUEST` / `ABORT` / `CLEAR` messages, keeps an `AbortController` per request id, and replies with `{ ...event, id }`. |
+| [core/execute-request.ts](projects/ngx-offload-client/src/lib/core/execute-request.ts) | Both | `executeRequest()`: the cache → fetch → compare → cache-write lifecycle, including the retry loop and the timeout deadline. Also defines the `ResponseCache` interface and `CacheEntry`, plus body/header encoding helpers. |
+| [core/inflight.ts](projects/ngx-offload-client/src/lib/core/inflight.ts) | Worker | `InflightRequests`: one network request per `dedupeKey()`, fanned out to every listener, aborted when the last one leaves, unshared when its cache entry is removed. |
+| [workers/offload.worker.ts](projects/ngx-offload-client/src/lib/workers/offload.worker.ts) | Worker | Worker entry. Routes `CONFIGURE` / `REQUEST` / `ABORT` / `CLEAR` / `INVALIDATE` messages, keeps a detach function per request id, and replies with `{ ...event, id }`. |
 | [workers/idb-cache.ts](projects/ngx-offload-client/src/lib/workers/idb-cache.ts) | Worker | `openIdbCache()` + `IdbCache`: the IndexedDB implementation of `ResponseCache`, with schema upgrade, LRU-style eviction by `storedAt`, and graceful failure (returns `null`). |
 | `workers/offload-worker.source.ts` | Main | **Generated.** `export const OFFLOAD_WORKER_SOURCE = "<minified worker JS>"`. Imported by `transport.ts`. Never edit; never commit. |
 | [scripts/build-worker.mjs](scripts/build-worker.mjs) | Build | Runs `tsc -p tsconfig.worker.json` (type-check only), then esbuild-bundles `offload.worker.ts` + `idb` into a minified IIFE and writes it out as the string module above. |
@@ -223,10 +226,12 @@ Worker and Blob exist?
 
 `offload.worker.ts` on `REQUEST`:
 
-1. Creates an `AbortController` and stores it under `id`. This happens **before** awaiting the cache, so an `ABORT` that arrives while IndexedDB is still opening still works.
-2. Awaits `cachePromise` (set by `CONFIGURE` to `openIdbCache(...)`; resolves to `null` if IndexedDB is unavailable).
-3. Calls `executeRequest(request, cache, signal, event => reply(id, event))`.
-4. Removes the controller when done.
+1. Computes `dedupeKey(request)` and joins the matching in-flight request, or starts one. The join is **synchronous**, so an `ABORT` that arrives while IndexedDB is still opening still works. Only read-only methods get a key; everything else runs on its own.
+2. The shared run awaits `cachePromise` (set by `CONFIGURE` to `openIdbCache(...)`; resolves to `null` if IndexedDB is unavailable).
+3. Calls `executeRequest(request, cache, signal, emit)`, where `emit` fans events out to every id waiting on that key.
+4. Stores a detach function under `id`, and removes it on the terminal event. `ABORT` detaches; the shared `fetch` is aborted only when the last listener has left.
+
+On `CLEAR` and `INVALIDATE` it first calls `inflight.unshare(...)`, synchronously, before the cache operation is awaited: every in-flight request whose cache entry the operation covers stops being joinable, so a request made after a logout or an invalidation cannot attach to one that started before it and be handed the data that was just removed. The running requests themselves are not aborted — their listeners asked before the operation and are owed an answer — and `IdbCache` separately refuses to write their responses back (§7).
 
 ### 4.8 `executeRequest()`: the core lifecycle
 
@@ -268,12 +273,15 @@ Details worth knowing:
 
 - **Raw text is cached, not parsed objects.** This makes "did anything change?" a cheap string comparison (`text === cachedText`) and avoids posting a duplicate payload across threads when nothing changed. The entry is parsed on read.
 - **Expired entries are skipped, not deleted.** `ttl` is per request, so "expired" is only true for the reader that asked; deleting would let a short-ttl screen take away what a long-ttl screen still shows offline. The entry is overwritten under the same key after the next successful fetch anyway.
+- **Cache modes.** `cacheMode` decides which halves of the diagram run: `'reload'` skips the read, `'no-store'` skips both, `'only-if-cached'` skips the network and reports a miss as status 504.
 - **Corrupt entries** (unparseable) are deleted, and the request falls through to the network.
 - **Cache write happens after delivery**, so a slow or failing IndexedDB never delays or breaks the response. Errors from `get`/`put`/`delete` are all swallowed.
 - **HTTP errors and network errors never write to the cache**, so a good cached entry is never replaced by an error.
 - **Abort gate.** Every emit goes through `send()`, which checks `signal.aborted`. After an abort, nothing more is emitted.
-- **Event guarantee:** at most one `CACHE_HIT`, then exactly one terminal event (`FRESH_DATA`, `NOT_MODIFIED` or `ERROR`), unless aborted.
-- **Request body encoding:** strings, `Blob`, `ArrayBuffer` and typed arrays are sent as-is; anything else (`undefined` excluded) is `JSON.stringify`'d, and `Content-Type: application/json` is added unless a content-type header was already given (checked case-insensitively).
+- **Event guarantee:** at most one `CACHE_HIT`, then exactly one terminal event (`FRESH_DATA`, `NOT_MODIFIED`, `CACHE_ONLY` or `ERROR`), unless aborted.
+- **Retries.** The fetch is one `attemptFetch()` call inside a loop. Network failures and timeouts always qualify; HTTP responses only on the configured statuses. The delay is `delay * 2 ** (attempt - 1)` capped at `maxDelay`, or `Retry-After` when the server sent one, and the wait is abortable.
+- **Timeouts.** `startDeadline()` builds a signal that follows the caller's and also fires after `timeout` ms. It covers reading the body as well, and because the caller's signal is untouched a timeout stays distinguishable from an abort.
+- **Request body encoding:** strings, `Blob`, `ArrayBuffer`, typed arrays, `FormData` and `URLSearchParams` are sent as-is; anything else (`undefined` excluded) is `JSON.stringify`'d, and `Content-Type: application/json` is added unless a content-type header was already given (checked case-insensitively).
 - **Response parsing:** `responseType: 'text'` → raw string; `'json'` → `JSON.parse`, with an empty body becoming `null`.
 
 ### 4.9 Back to the main thread
@@ -291,11 +299,12 @@ Worker → `postMessage({ ...event, id })`.
 | Event | `value` | `source` | `status` | `error` |
 |---|---|---|---|---|
 | `CACHE_HIT` | cached payload | `'cache'` | stays `'loading'` | — |
+| `CACHE_ONLY` | cached payload | `'cache'` | `'resolved'` | — |
 | `FRESH_DATA` | network payload | `'network'` | `'resolved'` | — |
 | `NOT_MODIFIED` | unchanged (cached value stays) | `'network'` | `'resolved'` | — |
 | `ERROR` | **unchanged** (keeps cached/previous data) | unchanged | `'error'` | `new OffloadError(...)` |
 
-`isLoading` is a `computed(() => status() === 'loading')`.
+`isLoading` is a `computed(() => status() === 'loading')`. Every event that carries a payload also sets `hasValue` and `updatedAt` — the entry's `storedAt` for cached data, the arrival time for fresh data.
 
 ### 4.10 Resource state machine
 
@@ -377,16 +386,18 @@ Defined in [core/protocol.ts](projects/ngx-offload-client/src/lib/core/protocol.
 | `REQUEST` | `id`, `request: WorkerRequest` | Run a request. |
 | `ABORT` | `id` | Abort that request's `fetch`. |
 | `CLEAR` | `id` | Wipe the cache store. |
+| `INVALIDATE` | `id`, `key` or `prefix` | Delete one entry, or every entry under a key prefix. |
 
 **Worker → Main (`WorkerToMain` = `OffloadEvent & { id }`)**
 
 | Type | Terminal? | Meaning |
 |---|---|---|
 | `CACHE_HIT` | no | Cached payload (+ `storedAt`); network request still running. |
+| `CACHE_ONLY` | yes | Cached payload (+ `storedAt`) for `cacheMode: 'only-if-cached'`; no request was made. |
 | `FRESH_DATA` | yes | Network payload that differs from the cache (or no cache). |
 | `NOT_MODIFIED` | yes | Network response is byte-identical to the cached text already delivered. |
 | `ERROR` | yes | `SerializedError { message, status?, statusText?, body? }`. |
-| `CLEARED` | yes | Reply to `CLEAR`. |
+| `CLEARED` | yes | Reply to `CLEAR` and to `INVALIDATE`. |
 
 Ids are allocated by `WorkerTransport` from one counter shared by requests and clears.
 
@@ -402,9 +413,10 @@ Implemented in [workers/idb-cache.ts](projects/ngx-offload-client/src/lib/worker
 - **Upgrade:** deletes *all* object stores and recreates `entries`. Bump `DB_VERSION` whenever the stored shape changes; losing the cache is fine because everything can be re-fetched.
 - **`blocking()`:** if another tab opens a newer version, this connection closes so the upgrade isn't stuck.
 - **Unavailable IndexedDB** (some private modes, etc.): `openIdbCache` returns `null`, and requests just go to the network without caching.
-- **Eviction:** in the same `readwrite` transaction as `put`, if `count > maxEntries`, the oldest entries (by `storedAt`) are deleted. Because every successful fetch rewrites `storedAt`, this behaves like "least recently refreshed".
-- **TTL:** checked at read time in `executeRequest`, not in storage.
-- **Writes after `clear()`:** `clear()` records `clearedAt`; `put()` skips any entry with `storedAt <= clearedAt`. A request that was in flight at logout can't put the previous user's data back. This only covers the tab that called `clear()`.
+- **Eviction:** in the same `readwrite` transaction as `put`, if `count > maxEntries`, the oldest entries (by `storedAt`) are deleted, skipping the key just written — a slow response can be the oldest row in the index, and a write must never evict itself. Because every successful fetch rewrites `storedAt`, this behaves like "least recently refreshed".
+- **TTL:** checked at read time in `executeRequest`, not in storage. An entry found expired is skipped but kept, because `ttl` belongs to the reader, not to the entry.
+- **Prefix deletion:** `invalidate({ prefix })` walks an `IDBKeyRange.bound(prefix, prefix + '\uffff')` cursor, which is exactly the keys starting with `prefix`.
+- **Writes after an emptying:** `clear()` records `clearedAt`, and `invalidate()` records the time per key and per prefix (the last `REMEMBERED_INVALIDATIONS = 100` of each, oldest dropped first); `put()` skips an entry whose `storedAt` is at or before any of those. A request that was in flight at a logout, or at an invalidation after a mutation, cannot put back what was just taken away. `delete()` keeps no record: it is the internal removal of an entry this code could not parse, and the fetch that follows it must still be able to write. This only covers the tab that called it.
 - **Cache key:** defaults to `"GET <absolute url>"`. Headers are **not** part of the key, so responses that depend on who is logged in share a key. Call `clearCache()` on logout, or pass an explicit `cacheKey` per user.
 
 ---
@@ -468,10 +480,12 @@ Run with `npm test` (Angular's `@angular/build:unit-test` builder with **Vitest*
 |---|---|
 | [core/execute-request.spec.ts](projects/ngx-offload-client/src/lib/core/execute-request.spec.ts) | The lifecycle in isolation with a fake `ResponseCache` and mocked `fetch`: no-cache path, cache-then-fresh, `NOT_MODIFIED`, falsy cached values, TTL expiry, corrupt entries, cache read/write failures, HTTP errors (no caching), network/parse errors, abort, empty JSON → `null`, text responses, body encoding. |
 | [transport.spec.ts](projects/ngx-offload-client/src/lib/transport.spec.ts) | `WorkerTransport` with a fake `Worker`: after an `error` event, pending and later idempotent requests finish on the main thread, a pending `POST` is failed rather than repeated, and `clearCache()` resolves. |
-| [workers/idb-cache.spec.ts](projects/ngx-offload-client/src/lib/workers/idb-cache.spec.ts) | `IdbCache` with a fake database: a `put()` from a request that started before `clear()` is skipped. |
+| [workers/idb-cache.spec.ts](projects/ngx-offload-client/src/lib/workers/idb-cache.spec.ts) | `IdbCache` against an in-memory stand-in for the `idb` transaction API: writes from before a `clear()` are skipped, overflow eviction drops the oldest but never the key just written, a write from before an `invalidate()` of its key or its prefix is skipped, and prefix matching is by string. |
+| [core/inflight.spec.ts](projects/ngx-offload-client/src/lib/core/inflight.spec.ts) | `dedupeKey()` grouping and separation, and `InflightRequests`: one run for many listeners, no sharing for a request that writes, abort only when the last listener leaves, and `unshare()` keeping a later request from joining one the cache no longer holds. |
+| [params.spec.ts](projects/ngx-offload-client/src/lib/params.spec.ts) · [retry.spec.ts](projects/ngx-offload-client/src/lib/retry.spec.ts) | Query-string building (sorting, arrays, dates, existing query, fragment) and retry-shorthand expansion. |
 | [offload-client.spec.ts](projects/ngx-offload-client/src/lib/offload-client.spec.ts) | The service and signals through `TestBed`: loading into signals, `baseUrl` + header merging, `OffloadError` mapping, setup failures surface as errors, `reload()` cancellation, cleanup on injector destroy, injection-context requirement, SSR `idle`. jsdom has no real Worker, so these exercise the `MainThreadTransport` path. |
 
-Not unit-tested: eviction in `idb-cache.ts`, worker-to-main message routing in `WorkerTransport`, and the worker message router (`offload.worker.ts`). They're covered only indirectly, through the shared `executeRequest` contract.
+Not unit-tested: the worker message router (`offload.worker.ts`). It is covered only indirectly, through the `executeRequest` and `InflightRequests` contracts it wires together.
 
 ---
 
@@ -487,6 +501,9 @@ Not unit-tested: eviction in `idb-cache.ts`, worker-to-main message routing in `
 | `SerializedError` → `OffloadError` | `Error` instances don't round-trip through `postMessage`. |
 | Token per `reload()` + listener removal on abort | Two independent guards against stale responses. |
 | Lazy, shared transport | No worker is spawned until something is actually requested; one worker per app. |
+| Deduplication in the worker, not the client | The worker is the one place every resource's request passes through, so sharing works across components that know nothing about each other. |
+| Fingerprint covers headers and credentials | Two requests may only share a response if nothing that could change it differs. |
+| Config `retry` limited to idempotent methods | A retried POST can create a second order; opting a POST in is a per-request decision. |
 | Transport interface + `cache: null` fallback | Same code path and API whether or not a worker is available. |
 | Signals, not Observables | Fits zoneless Angular; templates read `value()` / `status()` directly. |
 | Not routed through `HttpClient` | Requests run in the worker, so `HttpClient` interceptors don't apply. Use the `headers` config (a function for dynamic auth tokens). |

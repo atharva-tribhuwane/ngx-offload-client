@@ -4,6 +4,8 @@
   "scripts": {
     "ng": "ng",
     "build:worker": "node scripts/build-worker.mjs",
+    "format": "prettier --write projects scripts",
+    "format:check": "prettier --check projects scripts",
     "prebuild": "npm run build:worker",
     "build": "ng build",
     "postbuild": "node -e \"for (const f of ['README.md', 'LICENSE', 'CHANGELOG.md']) require('fs').copyFileSync(f, 'dist/ngx-offload-client/' + f)\"",

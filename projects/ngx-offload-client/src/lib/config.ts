@@ -1,4 +1,5 @@
 import { EnvironmentProviders, InjectionToken, makeEnvironmentProviders } from '@angular/core';
+import { OffloadRetry } from './retry';
 
 export interface OffloadClientConfig {
   /** Prefix for relative request URLs. Defaults to the document's base URI. */
@@ -16,6 +17,22 @@ export interface OffloadClientConfig {
   maxEntries?: number;
   /** Default max age of cached data in ms. `null` (default) means cached data never expires. */
   ttl?: number | null;
+  /**
+   * Default timeout in ms, applied to every request. `null` (default) waits indefinitely, which is
+   * what `fetch` does on its own.
+   */
+  timeout?: number | null;
+  /**
+   * Default retry policy. Applied only to idempotent requests (GET, HEAD, OPTIONS, PUT, DELETE),
+   * so a POST is never sent twice without being asked for. Defaults to no retries.
+   */
+  retry?: OffloadRetry;
+  /**
+   * Reload resources that failed as soon as the browser reports it is back online. Only a read
+   * (`GET`, `HEAD`, `OPTIONS`) that failed without an HTTP response is reloaded. Defaults to
+   * `false`, so 1.0's behaviour is unchanged until it is asked for.
+   */
+  retryOnReconnect?: boolean;
 }
 
 export type ResolvedOffloadClientConfig = Required<Omit<OffloadClientConfig, 'baseUrl'>> &
@@ -27,6 +44,9 @@ const DEFAULT_CONFIG: ResolvedOffloadClientConfig = {
   dbName: 'ngx-offload-client',
   maxEntries: 200,
   ttl: null,
+  timeout: null,
+  retry: 0,
+  retryOnReconnect: false,
 };
 
 export const OFFLOAD_CLIENT_CONFIG = new InjectionToken<ResolvedOffloadClientConfig>(

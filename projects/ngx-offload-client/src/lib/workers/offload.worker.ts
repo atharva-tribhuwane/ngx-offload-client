@@ -4,11 +4,22 @@
  * into offload-worker.source.ts, which the library starts from a Blob URL.
  */
 import { executeRequest, ResponseCache } from '../core/execute-request';
-import { MainToWorker, OffloadEvent, WorkerRequest, WorkerToMain } from '../core/protocol';
+import { InflightRequests } from '../core/inflight';
+import {
+  errorMessage,
+  invalidationCovers,
+  isTerminal,
+  MainToWorker,
+  OffloadEvent,
+  WorkerRequest,
+  WorkerToMain,
+} from '../core/protocol';
 import { openIdbCache } from './idb-cache';
 
 let cachePromise: Promise<ResponseCache | null> = Promise.resolve(null);
-const controllers = new Map<number, AbortController>();
+const inflight = new InflightRequests();
+/** Detaches one request id from its (possibly shared) network request. */
+const detachers = new Map<number, () => void>();
 
 addEventListener('message', (event: MessageEvent<MainToWorker>) => {
   const message = event.data;
@@ -17,37 +28,57 @@ addEventListener('message', (event: MessageEvent<MainToWorker>) => {
       cachePromise = openIdbCache(message.dbName, message.maxEntries);
       break;
     case 'REQUEST':
-      void handleRequest(message.id, message.request);
+      handleRequest(message.id, message.request);
       break;
     case 'ABORT':
-      controllers.get(message.id)?.abort();
-      controllers.delete(message.id);
+      detachers.get(message.id)?.();
+      detachers.delete(message.id);
       break;
     case 'CLEAR':
-      void handleClear(message.id);
+      // Unshared first, and synchronously, so nothing can join an older request in the gap
+      // before the cache has actually been emptied.
+      inflight.unshare(() => true);
+      void handleCacheOp(message.id, (cache) => cache.clear());
+      break;
+    case 'INVALIDATE':
+      inflight.unshare((cacheKey) => invalidationCovers(message, cacheKey));
+      void handleCacheOp(message.id, (cache) => cache.invalidate(message));
       break;
   }
 });
 
-async function handleRequest(id: number, request: WorkerRequest): Promise<void> {
-  const controller = new AbortController();
-  controllers.set(id, controller);
-  try {
-    const cache = await cachePromise;
-    await executeRequest(request, cache, controller.signal, (event) => reply(id, event));
-  } finally {
-    controllers.delete(id);
-  }
+function handleRequest(id: number, request: WorkerRequest): void {
+  let finished = false;
+  const detach = inflight.join(
+    request,
+    async (signal, emit) => {
+      const cache = await cachePromise;
+      await executeRequest(request, cache, signal, emit);
+    },
+    (event) => {
+      if (isTerminal(event)) {
+        finished = true;
+        detachers.delete(id);
+      }
+      reply(id, event);
+    },
+  );
+  // The request can already be over if it failed before its first await.
+  if (!finished) detachers.set(id, detach);
 }
 
-async function handleClear(id: number): Promise<void> {
+async function handleCacheOp(
+  id: number,
+  op: (cache: ResponseCache) => Promise<void>,
+): Promise<void> {
   try {
-    await (await cachePromise)?.clear();
+    const cache = await cachePromise;
+    if (cache) await op(cache);
     reply(id, { type: 'CLEARED' });
   } catch (err) {
     reply(id, {
       type: 'ERROR',
-      error: { message: err instanceof Error ? err.message : String(err) },
+      error: { message: errorMessage(err) },
     });
   }
 }

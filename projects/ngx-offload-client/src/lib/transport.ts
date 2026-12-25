@@ -1,6 +1,7 @@
 import { executeRequest } from './core/execute-request';
 import {
   IDEMPOTENT_METHODS,
+  InvalidateTarget,
   isTerminal,
   MainToWorker,
   OffloadEvent,
@@ -11,11 +12,11 @@ import { OFFLOAD_WORKER_SOURCE } from './workers/offload-worker.source';
 
 export type OffloadListener = (event: OffloadEvent) => void;
 
-const DESTROYED_MESSAGE = 'The offload transport was destroyed before the operation finished';
-
 export interface Transport {
   /** Starts a request. Returns a function that aborts it. */
   send(request: WorkerRequest, listener: OffloadListener): () => void;
+  /** Removes one cache entry, or every entry under a key prefix. */
+  invalidate(target: InvalidateTarget): Promise<void>;
   clearCache(): Promise<void>;
   destroy(): void;
 }
@@ -98,15 +99,25 @@ class WorkerTransport implements Transport {
     };
   }
 
+  invalidate(target: InvalidateTarget): Promise<void> {
+    if (this.fallback) return this.fallback.invalidate(target);
+    return this.cacheOp((id) => ({ type: 'INVALIDATE', id, ...target }));
+  }
+
   clearCache(): Promise<void> {
     if (this.fallback) return this.fallback.clearCache();
+    return this.cacheOp((id) => ({ type: 'CLEAR', id }));
+  }
+
+  /** Sends a cache message and resolves when the worker reports back. */
+  private cacheOp(build: (id: number) => MainToWorker): Promise<void> {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, {
         listener: (event) =>
           event.type === 'ERROR' ? reject(new Error(event.error.message)) : resolve(),
       });
-      this.post({ type: 'CLEAR', id });
+      this.post(build(id));
     });
   }
 
@@ -117,7 +128,10 @@ class WorkerTransport implements Transport {
       // A request listener belongs to a resource that is being torn down too, but a cache
       // operation is awaited by application code that would otherwise never be resumed.
       if (!entry.request) {
-        entry.listener({ type: 'ERROR', error: { message: DESTROYED_MESSAGE } });
+        entry.listener({
+          type: 'ERROR',
+          error: { message: 'The offload transport was destroyed before the operation finished' },
+        });
       }
     }
     this.worker.terminate();
@@ -136,7 +150,13 @@ class WorkerTransport implements Transport {
     for (const [id, entry] of this.pending) {
       if (!entry.request) {
         this.pending.delete(id);
-        entry.listener({ type: 'CLEARED' });
+        // The worker died before it touched IndexedDB, so the entries are still there and a
+        // later worker will serve them again. Reporting success would tell a logout flow that
+        // the previous user's cached responses were gone when they were not.
+        entry.listener({
+          type: 'ERROR',
+          error: { message: 'The offload worker stopped before the cache operation ran' },
+        });
         continue;
       }
       if (!IDEMPOTENT_METHODS.includes(entry.request.method)) {
@@ -176,6 +196,9 @@ class MainThreadTransport implements Transport {
     );
     return () => controller.abort();
   }
+
+  // The fallback has no cache, so there is nothing to remove.
+  async invalidate(_target: InvalidateTarget): Promise<void> {}
 
   async clearCache(): Promise<void> {}
 
