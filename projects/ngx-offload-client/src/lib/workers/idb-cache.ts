@@ -1,13 +1,11 @@
 import { DBSchema, IDBPDatabase, openDB } from 'idb';
-import { CacheEntry, ResponseCache } from '../core/execute-request';
+import {
+  CACHE_DB_VERSION as DB_VERSION,
+  CACHE_STORE as STORE,
+  CacheEntry,
+  ResponseCache,
+} from '../core/execute-request';
 import { invalidationCovers, InvalidateTarget } from '../core/protocol';
-
-/**
- * Bump when the stored shape changes. The upgrade wipes all stores, which is acceptable
- * because everything in here can be re-fetched.
- */
-const DB_VERSION = 1;
-const STORE = 'entries';
 
 /**
  * How many invalidated targets to remember. One timestamp is enough for `clear()`, which covers

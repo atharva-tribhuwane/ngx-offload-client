@@ -311,7 +311,7 @@ Extends `Error`. For HTTP errors (any non-2xx response) it also has `status`, `s
 
 - **HttpClient interceptors don't apply.** Requests are made with `fetch` inside the worker. Use the `headers` config function for auth tokens.
 - **Content Security Policy:** the worker is started from a `blob:` URL. If your app sets a CSP, allow `worker-src blob:`. If the browser blocks the worker anyway, requests run on the main thread without caching.
-- **Each resource makes its own request.** Two components asking for the same URL make two requests; they share the cache entry.
+- **Identical reads share one request.** Two components asking for the same `GET`, `HEAD` or `OPTIONS` request (same URL, headers and options) at the same time make one network request between them. Other methods are never shared. On the main-thread fallback each request runs on its own.
 - **Server-side rendering:** on the server, resources stay `idle`. The browser makes the request after hydration.
 
 ---

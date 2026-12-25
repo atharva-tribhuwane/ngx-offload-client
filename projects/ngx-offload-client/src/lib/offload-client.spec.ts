@@ -8,7 +8,7 @@ import {
   signal,
 } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { provideOffloadClient } from './config';
+import { OFFLOAD_CLIENT_CONFIG, provideOffloadClient } from './config';
 import { OffloadEvent } from './core/protocol';
 import { OffloadClient } from './offload-client';
 import { OffloadError } from './offload-error';
@@ -55,6 +55,16 @@ describe('OffloadClient', () => {
     // A response of `null` is data, even though `value()` reads falsy.
     expect(res.hasValue()).toBe(true);
     expect(res.updatedAt()).toBeCloseTo(Date.now(), -3);
+  });
+
+  it('keeps a default when the config passes that field as undefined', () => {
+    setup(provideOffloadClient({ maxEntries: undefined, dbName: undefined, ttl: null }));
+    const config = TestBed.inject(OFFLOAD_CLIENT_CONFIG);
+
+    expect(config.maxEntries).toBe(200);
+    expect(config.dbName).toBe('ngx-offload-client');
+    // `null` is a value, not a missing one.
+    expect(config.ttl).toBeNull();
   });
 
   it('resolves URLs against baseUrl and merges headers', async () => {
@@ -426,6 +436,25 @@ describe('OffloadClient', () => {
 
       expect(res.isLoading()).toBe(true);
       expect(res.value()).toEqual({ ok: true });
+    });
+
+    it('ends in error when the factory throws, and recovers once it stops throwing', async () => {
+      const client = setup();
+      const item = signal<{ slug: string } | null>(null);
+      const res = TestBed.runInInjectionContext(() =>
+        client.resource(() => ({ url: `/items/${item()!.slug}` })),
+      );
+      TestBed.tick();
+
+      expect(res.status()).toBe('error');
+      expect(res.error()?.message).toMatch(/slug/);
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      item.set({ slug: 'a' });
+      TestBed.tick();
+
+      await vi.waitFor(() => expect(res.status()).toBe('resolved'));
+      expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('http://localhost:3000/items/a');
     });
 
     it('needs an injection context even with manualCleanup', () => {

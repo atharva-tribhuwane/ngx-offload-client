@@ -369,7 +369,8 @@ OffloadClient.clearCache()
         WorkerTransport: id, listener → post CLEAR{id}
            worker: (await cachePromise)?.clear() → reply CLEARED (or ERROR)
         promise resolves on CLEARED, rejects on ERROR
-        MainThreadTransport: resolves immediately (there is no cache)
+        MainThreadTransport: clears the IndexedDB store directly from the main thread
+        (a worker may have written entries before it died); resolves at once if there is no database
 ```
 
 ---
@@ -408,10 +409,10 @@ Ids are allocated by `WorkerTransport` from one counter shared by requests and c
 
 Implemented in [workers/idb-cache.ts](projects/ngx-offload-client/src/lib/workers/idb-cache.ts) on top of the [`idb`](https://github.com/jakearchibald/idb) promise wrapper.
 
-- **Database:** `dbName` (default `ngx-offload-client`), version `DB_VERSION = 1`.
+- **Database:** `dbName` (default `ngx-offload-client`), version `CACHE_DB_VERSION = 1` (in `core/execute-request.ts`, shared with the main-thread fallback).
 - **Store:** `entries`, `keyPath: 'key'`, with an index on `storedAt`.
 - **Record:** `CacheEntry { key: string; text: string; storedAt: number }`. `storedAt` is the time the request **started**, not when it finished.
-- **Upgrade:** deletes *all* object stores and recreates `entries`. Bump `DB_VERSION` whenever the stored shape changes; losing the cache is fine because everything can be re-fetched.
+- **Upgrade:** deletes *all* object stores and recreates `entries`. Bump `CACHE_DB_VERSION` whenever the stored shape changes; losing the cache is fine because everything can be re-fetched.
 - **`blocking()`:** if another tab opens a newer version, this connection closes so the upgrade isn't stuck.
 - **Unavailable IndexedDB** (some private modes, etc.): `openIdbCache` returns `null`, and requests just go to the network without caching.
 - **Eviction:** in the same `readwrite` transaction as `put`, if `count > maxEntries`, the oldest entries (by `storedAt`) are deleted, skipping the key just written — a slow response can be the oldest row in the index, and a write must never evict itself. Because every successful fetch rewrites `storedAt`, this behaves like "least recently refreshed".
@@ -428,7 +429,8 @@ Used when `Worker`/`Blob` don't exist, when creating the worker throws, or when 
 
 - Runs the **same** `executeRequest` with `cache = null`, so there are no `CACHE_HIT`/`NOT_MODIFIED` events and no caching.
 - Each request gets an `AbortController`; the returned abort function calls `controller.abort()`.
-- `clearCache()` is a no-op; `destroy()` aborts everything in flight.
+- `clearCache()` and `invalidate()` edit IndexedDB directly from the main thread, since a worker may have written entries before it died. With no database (nothing was ever cached) they resolve without creating one.
+- `destroy()` aborts everything in flight.
 
 The public API and signals behave identically; only caching and the threading benefit are lost.
 
