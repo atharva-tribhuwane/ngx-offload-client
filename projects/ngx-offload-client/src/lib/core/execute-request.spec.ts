@@ -274,6 +274,17 @@ describe('executeRequest', () => {
       return events;
     }
 
+    // Reads the delays off the fake clock. Spying on setTimeout here would save the fake one, and
+    // vitest restores every spy when the file ends, leaving later files with timers that never fire.
+    function retryDelays(respond: () => Promise<Response>) {
+      const times: number[] = [];
+      fetchMock.mockImplementation(() => {
+        times.push(Date.now());
+        return respond();
+      });
+      return () => times.slice(1).map((time, i) => time - times[i]);
+    }
+
     it('retries a network failure and delivers the eventual success', async () => {
       fetchMock
         .mockRejectedValueOnce(new TypeError('Failed to fetch'))
@@ -286,12 +297,11 @@ describe('executeRequest', () => {
     });
 
     it('backs off exponentially, capped at maxDelay', async () => {
-      fetchMock.mockRejectedValue(new TypeError('Failed to fetch'));
-      const timer = vi.spyOn(globalThis, 'setTimeout');
+      const delays = retryDelays(() => Promise.reject(new TypeError('Failed to fetch')));
 
       await runWithTimers(request({ retry: retry({ attempts: 4, delay: 100, maxDelay: 250 }) }));
 
-      expect(timer.mock.calls.map((call) => call[1])).toEqual([100, 200, 250, 250]);
+      expect(delays()).toEqual([100, 200, 250, 250]);
       expect(fetchMock).toHaveBeenCalledTimes(5);
     });
 
@@ -315,20 +325,19 @@ describe('executeRequest', () => {
     });
 
     it('honours Retry-After, in seconds and as a date', async () => {
-      const timer = vi.spyOn(globalThis, 'setTimeout');
-      fetchMock.mockResolvedValue(
-        new Response('slow down', { status: 503, headers: { 'Retry-After': '2' } }),
-      );
-      await runWithTimers(request({ retry: retry({ attempts: 1, delay: 100 }) }));
-      expect(timer.mock.calls.at(-1)?.[1]).toBe(2_000);
+      const slowDown = (retryAfter: string) =>
+        retryDelays(
+          async () =>
+            new Response('slow down', { status: 503, headers: { 'Retry-After': retryAfter } }),
+        );
 
-      timer.mockClear();
-      const when = new Date(Date.now() + 3_000).toUTCString();
-      fetchMock.mockResolvedValue(
-        new Response('slow down', { status: 503, headers: { 'Retry-After': when } }),
-      );
+      let delays = slowDown('2');
       await runWithTimers(request({ retry: retry({ attempts: 1, delay: 100 }) }));
-      expect(timer.mock.calls.at(-1)?.[1]).toBeGreaterThan(2_000);
+      expect(delays()).toEqual([2_000]);
+
+      delays = slowDown(new Date(Date.now() + 3_000).toUTCString());
+      await runWithTimers(request({ retry: retry({ attempts: 1, delay: 100 }) }));
+      expect(delays()[0]).toBeGreaterThan(2_000);
     });
 
     it('stops retrying as soon as the caller aborts', async () => {
